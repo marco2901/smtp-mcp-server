@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { withClient } from "./imap";
 import type { Accounts, ImapConfig } from "../accounts";
+import { contentDispositionHeader } from "../content-disposition";
 
 interface StoredFile {
   path: string;
@@ -43,16 +44,22 @@ export function registerAttachmentRoute(app: Express): void {
     await purgeExpired();
     const f = store.get(token);
     if (!f || f.expiresAt <= Date.now()) {
-      res.status(404).send("Link expired or not found.");
+      res.status(404).json({ error: "Link expired or not found." });
       return;
     }
     res.setHeader("Content-Type", f.contentType || "application/octet-stream");
-    res.setHeader("Content-Disposition", `attachment; filename="${f.filename.replace(/"/g, "")}"`);
+    res.setHeader("Content-Disposition", contentDispositionHeader(f.filename));
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
     const stream = createReadStream(f.path);
     stream.on("error", () => {
-      if (!res.headersSent) res.status(500).send("Read error.");
+      // Read failed: report an error instead of a truncated/200 body, and do NOT
+      // consume the one-time link so the user can retry.
+      if (!res.headersSent) res.status(500).json({ error: "Could not read the file." });
+      else res.destroy();
     });
-    stream.on("close", () => {
+    // Consume the link only once the response was delivered successfully.
+    res.on("finish", () => {
       store.delete(token);
       fs.unlink(f.path).catch(() => {});
     });
