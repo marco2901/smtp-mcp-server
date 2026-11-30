@@ -11,7 +11,7 @@ import { registerImapTools } from "./tools/imap";
 import { registerComposeTools } from "./tools/compose";
 import { registerAttachmentTools, registerAttachmentRoute } from "./tools/attachments";
 import { registerOAuthDiscovery, wwwAuthenticate, OAuthDiscoveryConfig } from "./oauth";
-import { parseAccounts } from "./accounts";
+import { parseAccounts, setupProblem } from "./accounts";
 const { version } = require("../package.json") as { version: string };
 
 const {
@@ -33,6 +33,9 @@ const anySmtp = accounts.some((a) => !!a.smtp);
 const anyBoth = accounts.some((a) => !!a.imap && !!a.smtp);
 
 const mcpApiKey = process.env.MCP_API_KEY || "";
+// Optional second static key that only gets the reading tools (list/read/search,
+// folders, attachments) — e.g. for a bot that must never send, move or delete.
+const readOnlyApiKey = process.env.MCP_READONLY_API_KEY || "";
 const oidcIntrospectionUrl = process.env.OIDC_INTROSPECTION_URL || "";
 const oidcClientId = process.env.OIDC_CLIENT_ID || "";
 const oidcClientSecret = process.env.OIDC_CLIENT_SECRET || "";
@@ -60,14 +63,21 @@ if (!accounts.list.length) {
   process.exit(1);
 }
 
-async function isAuthorized(req: Request): Promise<boolean> {
-  if (!mcpApiKey) return true;
+type Access = "full" | "read";
+
+async function authorize(req: Request): Promise<Access | null> {
+  if (!mcpApiKey && !readOnlyApiKey) return "full";
 
   const auth = req.headers.authorization || "";
 
-  if (auth === `Bearer ${mcpApiKey}`) {
+  if (mcpApiKey && auth === `Bearer ${mcpApiKey}`) {
     console.log("Auth OK: static Bearer token");
-    return true;
+    return "full";
+  }
+
+  if (readOnlyApiKey && auth === `Bearer ${readOnlyApiKey}`) {
+    console.log("Auth OK: read-only Bearer token");
+    return "read";
   }
 
   if (auth.startsWith("Bearer ") && oidcIntrospectionUrl && oidcClientId && oidcClientSecret) {
@@ -86,19 +96,20 @@ async function isAuthorized(req: Request): Promise<boolean> {
       });
       const data = (await resp.json()) as { active?: boolean };
       console.log(`Introspection: HTTP ${resp.status}, active=${data.active}`);
-      return data.active === true;
+      if (data.active === true) return "full";
     } catch (e) {
       console.error("Introspection failed:", e);
     }
   }
 
   console.warn(`Auth DENIED for ${req.method} ${req.path}`);
-  return false;
+  return null;
 }
 
 function authMiddleware(req: Request, res: Response, next: NextFunction): void {
-  isAuthorized(req).then((ok) => {
-    if (ok) {
+  authorize(req).then((access) => {
+    if (access) {
+      res.locals.access = access;
       next();
     } else {
       if (oauthConfig) {
@@ -110,24 +121,12 @@ function authMiddleware(req: Request, res: Response, next: NextFunction): void {
   });
 }
 
-async function main() {
+function buildServer(readOnly: boolean): McpServer {
   const accountList = accounts.list
-    .map((a) => `- ${a.id}: ${a.label}${a.imap ? " [read]" : ""}${a.smtp ? " [send]" : ""}`)
+    .map((a) => `- ${a.id}: ${a.label}${a.imap ? " [read]" : ""}${a.smtp && !readOnly ? " [send]" : ""}`)
     .join("\n");
 
-  const server = new McpServer(
-    { name: "email", version },
-    {
-      instructions: `
-Email MCP Server (IMAP read + SMTP send), multi-mailbox.
-
-This server serves several mailboxes. EVERY tool takes an "account" parameter —
-pass one of the ids below. If omitted, the default "${accounts.defaultId}" is used.
-Confirm which mailbox when it is ambiguous.
-
-Mailboxes:
-${accountList}
-
+  const fullGuide = `
 Reading (IMAP): list_emails, read_email, search_emails, list_folders,
 mark_as_read / mark_as_unread, list_attachments, get_attachment, verify_imap_connection.
 Organizing (IMAP): move_emails (to a folder or alias: inbox, archive, trash, junk), delete_emails
@@ -144,17 +143,38 @@ e.g. a Paperless or OneDrive link) or as base64. To hand the user a file FROM an
 get_attachment (returns a one-time download link).
 
 UIDs come from list_emails/search_emails and are stable per mailbox+account.
-Always confirm the recipient and content with the user before sending.
+Always confirm the recipient and content with the user before sending.`;
+
+  const readGuide = `
+READ-ONLY ACCESS: this connection can only read. Available: list_emails, read_email,
+search_emails, list_folders, list_attachments, get_attachment, verify_imap_connection.
+Nothing can be sent, moved, deleted or flagged.
+
+UIDs come from list_emails/search_emails and are stable per mailbox+account.`;
+
+  const server = new McpServer(
+    { name: "email", version },
+    {
+      instructions: `
+Email MCP Server (IMAP read${readOnly ? "" : " + SMTP send"}), multi-mailbox.
+
+This server serves several mailboxes. EVERY tool takes an "account" parameter —
+pass one of the ids below. If omitted, the default "${accounts.defaultId}" is used.
+Confirm which mailbox when it is ambiguous.
+
+Mailboxes:
+${accountList}
+${readOnly ? readGuide : fullGuide}
       `.trim(),
     }
   );
 
-  if (anySmtp) {
+  if (anySmtp && !readOnly) {
     registerEmailTools(server, accounts);
   }
 
   // Reply / forward / draft need both reading (fetch original, save drafts) and sending.
-  if (anyBoth) {
+  if (anyBoth && !readOnly) {
     registerComposeTools(server, accounts);
   }
 
@@ -164,14 +184,32 @@ Always confirm the recipient and content with the user before sending.
   }
 
   if (anyImap) {
-    registerImapTools(server, accounts);
+    registerImapTools(server, accounts, { readOnly });
   }
 
+  return server;
+}
+
+async function main() {
+  // Tell the operator early which mailboxes still need credentials.
+  for (const st of accounts.status()) {
+    const acc = accounts.resolve(st.id);
+    for (const kind of ["imap", "smtp"] as const) {
+      const problem = setupProblem(acc, kind);
+      if (problem) console.warn(`SETUP: ${problem}`);
+    }
+  }
+
+  const fullServer = buildServer(false);
+  const readServer = readOnlyApiKey ? buildServer(true) : fullServer;
+  const serverFor = (res: Response): McpServer => (res.locals.access === "read" ? readServer : fullServer);
+  const server = fullServer;
   if (useHttp) {
     const app = express();
     app.use(express.json());
 
     const sseTransports: Record<string, SSEServerTransport> = {};
+    const sseAccess: Record<string, Access> = {};
 
     // Public OAuth discovery endpoints — MUST be before the auth middleware.
     if (oauthConfig) {
@@ -184,6 +222,20 @@ Always confirm the recipient and content with the user before sending.
       registerAttachmentRoute(app);
     }
 
+    // Public liveness/setup probe — no credentials, no mailbox addresses.
+    app.get("/health", (_req, res) => {
+      const mailboxes = accounts.status();
+      const ready = mailboxes.every((m) => m.read !== "missing_credentials" && m.send !== "missing_credentials");
+      res.json({
+        status: ready ? "ok" : "needs_setup",
+        version,
+        mailboxes,
+        ...(ready
+          ? {}
+          : { hint: "Some mailbox credentials are missing or still placeholders — fill them in MAIL_ACCOUNTS and restart." }),
+      });
+    });
+
     app.use(authMiddleware);
 
     app.post("/mcp", async (req, res) => {
@@ -192,7 +244,7 @@ Always confirm the recipient and content with the user before sending.
           sessionIdGenerator: undefined,
         });
         res.on("close", () => transport.close());
-        await server.connect(transport);
+        await serverFor(res).connect(transport);
         await transport.handleRequest(req, res, req.body);
       } catch (error) {
         console.error("Error handling MCP request:", error);
@@ -227,11 +279,13 @@ Always confirm the recipient and content with the user before sending.
       try {
         const transport = new SSEServerTransport("/messages", res);
         sseTransports[transport.sessionId] = transport;
+        sseAccess[transport.sessionId] = res.locals.access;
         res.on("close", () => {
           delete sseTransports[transport.sessionId];
+          delete sseAccess[transport.sessionId];
           transport.close();
         });
-        await server.connect(transport);
+        await serverFor(res).connect(transport);
       } catch (error) {
         console.error("Error handling SSE request:", error);
         if (!res.headersSent) {
@@ -247,6 +301,11 @@ Always confirm the recipient and content with the user before sending.
     app.post("/messages", async (req, res) => {
       const sessionId = req.query.sessionId as string;
       const transport = sseTransports[sessionId];
+      // A session opened with full access must not be driven with a read-only key.
+      if (transport && sseAccess[sessionId] === "full" && res.locals.access !== "full") {
+        res.status(403).send("Forbidden");
+        return;
+      }
       if (transport) {
         await transport.handlePostMessage(req, res, req.body);
       } else {
