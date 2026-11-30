@@ -22,7 +22,18 @@ export async function withClient<T>(
     auth: { user: config.user, pass: config.pass },
     logger: false,
   });
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (e) {
+    // imapflow only says "Command failed" on a rejected login — make it actionable.
+    if ((e as any)?.authenticationFailed) {
+      throw new Error(
+        `IMAP login to ${config.host} failed: the server rejected user/password. ` +
+          `Check the IMAP credentials in MAIL_ACCOUNTS and restart the server.`
+      );
+    }
+    throw e;
+  }
   try {
     return await fn(client);
   } finally {
@@ -158,7 +169,12 @@ async function resolveMailbox(client: ImapFlow, name: string): Promise<string | 
   return nested ? nested.path : null;
 }
 
-export function registerImapTools(server: McpServer, accounts: Accounts) {
+export interface ImapToolOptions {
+  /** Register only the reading tools (no flag changes, move, delete or folder creation). */
+  readOnly?: boolean;
+}
+
+export function registerImapTools(server: McpServer, accounts: Accounts, opts: ImapToolOptions = {}) {
   const hint = accounts.hint();
 
   const summarize = (msg: any): string => {
@@ -312,6 +328,27 @@ export function registerImapTools(server: McpServer, accounts: Accounts) {
   );
 
   server.tool(
+    "verify_imap_connection",
+    `Verify that the IMAP connection is working. ${hint}`,
+    accountOnlySchema.shape,
+    async ({ account }: z.infer<typeof accountOnlySchema>) => {
+      return withAccountImap(accounts, account, async (client) => {
+        const box = await client.getMailboxLock("INBOX");
+        try {
+          const status = client.mailbox;
+          const exists = status && typeof status !== "boolean" ? status.exists : 0;
+          return textResult(`IMAP connection verified.\nINBOX messages: ${exists}`);
+        } finally {
+          box.release();
+        }
+      });
+    }
+  );
+
+  // Everything below changes the mailbox — skipped for read-only access.
+  if (opts.readOnly) return;
+
+  server.tool(
     "mark_as_read",
     `Mark an email as read (adds the \\Seen flag) by UID. ${hint}`,
     flagSchema.shape,
@@ -342,24 +379,6 @@ export function registerImapTools(server: McpServer, accounts: Accounts) {
           return textResult(ok ? `Marked UID ${uid} as unread.` : `Could not update UID ${uid}.`);
         } finally {
           lock.release();
-        }
-      });
-    }
-  );
-
-  server.tool(
-    "verify_imap_connection",
-    `Verify that the IMAP connection is working. ${hint}`,
-    accountOnlySchema.shape,
-    async ({ account }: z.infer<typeof accountOnlySchema>) => {
-      return withAccountImap(accounts, account, async (client) => {
-        const box = await client.getMailboxLock("INBOX");
-        try {
-          const status = client.mailbox;
-          const exists = status && typeof status !== "boolean" ? status.exists : 0;
-          return textResult(`IMAP connection verified.\nINBOX messages: ${exists}`);
-        } finally {
-          box.release();
         }
       });
     }
