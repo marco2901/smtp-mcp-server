@@ -9,7 +9,7 @@
   "scripts": {
     "start": "ts-node src/index.ts",
     "build": "tsc",
-    "test": "npm run build && node --test",
+    "test": "npm run build && node --test test/",
     "inspect": "npm run build && npx -y @modelcontextprotocol/inspector node build/index.js"
   },
   "engines": {

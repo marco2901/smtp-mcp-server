@@ -7,6 +7,7 @@ import { z } from "zod/v3";
 import type { Accounts, Account, ImapConfig, SmtpConfig } from "../accounts";
 import { withClient } from "./imap";
 import { attachmentInputSchema, toNodemailerAttachments } from "../attach-input";
+import { buildForwardBodies, buildReplyBodies, type Original } from "../quote";
 
 type Addr = { address?: string; name?: string };
 
@@ -25,25 +26,31 @@ function addrString(list: Addr[]): string {
     .join(", ");
 }
 
-function stripHtml(html: string): string {
-  return html
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+function originalOf(p: any): Original {
+  return {
+    from: addrList(p.from),
+    to: addrList(p.to),
+    cc: addrList(p.cc),
+    date: p.date,
+    subject: p.subject,
+    text: p.text,
+    html: p.html,
+  };
 }
 
-function quoteOriginal(parsed: any): string {
-  const from = addrString(addrList(parsed.from)) || "sender";
-  const date = parsed.date ? new Date(parsed.date).toString() : "";
-  const original = (parsed.text || (parsed.html ? stripHtml(parsed.html) : "") || "").trim();
-  const quoted = original
-    .split("\n")
-    .map((l: string) => `> ${l}`)
-    .join("\n");
-  return `On ${date}, ${from} wrote:\n${quoted}`;
+/** Inline images the original HTML references via cid:, so the quote shows them. */
+function inlineImages(p: any): Record<string, unknown>[] {
+  const html: string = typeof p.html === "string" ? p.html : "";
+  if (!html) return [];
+  return (p.attachments || [])
+    .filter((a: any) => a.cid && html.includes(`cid:${a.cid}`))
+    .map((a: any) => ({
+      filename: a.filename || "image",
+      content: a.content,
+      contentType: a.contentType,
+      cid: a.cid,
+      contentDisposition: "inline",
+    }));
 }
 
 function textResult(text: string) {
@@ -78,7 +85,7 @@ async function fetchParsed(client: ImapFlow, mailbox: string, uid: number) {
   try {
     const msg = await client.fetchOne(String(uid), { uid: true, source: true }, { uid: true });
     if (!msg || !msg.source) return null;
-    const parsed = await simpleParser(msg.source);
+    const parsed = await simpleParser(msg.source, { keepCidLinks: true });
     return { source: msg.source as Buffer, parsed };
   } finally {
     lock.release();
@@ -90,7 +97,11 @@ const account = z.string().optional().describe("Which mailbox to act on (see too
 const replySchema = z.object({
   account,
   uid: z.number().describe("UID of the message to reply to (from list_emails/search_emails)"),
-  body: z.string().describe("Your reply text. Inserted ABOVE the quoted original."),
+  body: z.string().describe("Your reply text (plain text). Inserted ABOVE the quoted original."),
+  html: z
+    .string()
+    .optional()
+    .describe("Optional: your reply as HTML. Default: built from body. The quote is added below either way."),
   mailbox: z.string().optional().describe("Mailbox the original is in (default: INBOX)"),
   reply_all: z.boolean().optional().describe("Reply to all original recipients (Cc them). Default false."),
   send: z.boolean().optional().describe("true = send immediately. false (default) = save a draft for review."),
@@ -104,7 +115,11 @@ const forwardSchema = z.object({
   account,
   uid: z.number().describe("UID of the message to forward"),
   to: z.string().describe("Recipient(s) to forward to (comma-separated)"),
-  body: z.string().optional().describe("Your comment. Inserted ABOVE the forwarded original."),
+  body: z.string().optional().describe("Your comment (plain text). Inserted ABOVE the forwarded original."),
+  html: z
+    .string()
+    .optional()
+    .describe("Optional: your comment as HTML. Default: built from body."),
   mailbox: z.string().optional().describe("Mailbox the original is in (default: INBOX)"),
   send: z.boolean().optional().describe("true = send immediately. false (default) = save a draft for review."),
   cc: z.string().optional().describe("Cc recipients (comma-separated)."),
@@ -210,8 +225,8 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
           subject,
           inReplyTo: p.messageId,
           references: refs.join(" "),
-          text: `${args.body}\n\n${quoteOriginal(p)}`,
-          attachments: toNodemailerAttachments(args.attachments),
+          ...buildReplyBodies({ body: args.body, html: args.html }, originalOf(p)),
+          attachments: [...inlineImages(p), ...(toNodemailerAttachments(args.attachments) || [])],
         };
 
         if (args.send) {
@@ -244,16 +259,11 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
         const p = orig.parsed as any;
 
         const subject = /^fwd?:/i.test(p.subject || "") ? p.subject : `Fwd: ${p.subject || ""}`;
-        const header =
-          `---------- Forwarded message ----------\n` +
-          `From: ${addrString(addrList(p.from))}\n` +
-          `Date: ${p.date ? new Date(p.date).toString() : ""}\n` +
-          `Subject: ${p.subject || ""}\n` +
-          `To: ${addrString(addrList(p.to))}\n\n`;
         const originalAttachments = (p.attachments || []).map((a: any) => ({
           filename: a.filename || "attachment",
           content: a.content,
           contentType: a.contentType,
+          ...(a.cid ? { cid: a.cid } : {}),
         }));
         const extraAttachments = toNodemailerAttachments(args.attachments) || [];
 
@@ -263,7 +273,7 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
           cc: args.cc,
           subject,
           references: [p.references, p.messageId].flat().filter(Boolean).join(" "),
-          text: `${args.body ? args.body + "\n\n" : ""}${header}${p.text || (p.html ? stripHtml(p.html) : "")}`,
+          ...buildForwardBodies({ body: args.body, html: args.html }, originalOf(p)),
           attachments: [...originalAttachments, ...extraAttachments],
         };
 
