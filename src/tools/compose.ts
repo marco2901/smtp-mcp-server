@@ -7,7 +7,15 @@ import { z } from "zod/v3";
 import type { Accounts, Account, ImapConfig, SmtpConfig } from "../accounts";
 import { withClient } from "./imap";
 import { attachmentInputSchema, toNodemailerAttachments } from "../attach-input";
-import { buildForwardBodies, buildReplyBodies, type Original } from "../quote";
+import {
+  buildForwardBodies,
+  buildReplyBodies,
+  forwardSubject,
+  originalParts,
+  replySubject,
+  type Original,
+  type QuoteMode,
+} from "../quote";
 
 type Addr = { address?: string; name?: string };
 
@@ -38,26 +46,11 @@ function originalOf(p: any): Original {
   };
 }
 
-/** Inline images the original HTML references via cid:, so the quote shows them. */
-function inlineImages(p: any): Record<string, unknown>[] {
-  const html: string = typeof p.html === "string" ? p.html : "";
-  if (!html) return [];
-  return (p.attachments || [])
-    .filter((a: any) => a.cid && html.includes(`cid:${a.cid}`))
-    .map((a: any) => ({
-      filename: a.filename || "image",
-      content: a.content,
-      contentType: a.contentType,
-      cid: a.cid,
-      contentDisposition: "inline",
-    }));
-}
-
 function textResult(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
-function buildRaw(mail: Record<string, unknown>): Promise<Buffer> {
+export function buildRaw(mail: Record<string, unknown>): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     new MailComposer(mail).compile().build((err: Error | null, msg: Buffer) =>
       err ? reject(err) : resolve(msg)
@@ -94,14 +87,32 @@ async function fetchParsed(client: ImapFlow, mailbox: string, uid: number) {
 
 const account = z.string().optional().describe("Which mailbox to act on (see tool description for ids).");
 
+const htmlParam = z
+  .string()
+  .optional()
+  .describe(
+    "Your own text as HTML: <p> per paragraph, <ul><li> for lists, <b> for emphasis. " +
+      "Wrapped in Calibri 11pt with 12px paragraph spacing unless you send your own wrapper <div>. " +
+      "No signature, the mail client adds it."
+  );
+
+const quoteParam = z
+  .enum(["html", "text", "none"])
+  .optional()
+  .describe(
+    'How to include the original below your text: "html" (default) = original HTML with signatures and logos, ' +
+      '"text" = original as plain text, "none" = no history.'
+  );
+
 const replySchema = z.object({
   account,
   uid: z.number().describe("UID of the message to reply to (from list_emails/search_emails)"),
-  body: z.string().describe("Your reply text (plain text). Inserted ABOVE the quoted original."),
-  html: z
+  html: htmlParam,
+  body: z
     .string()
     .optional()
-    .describe("Optional: your reply as HTML. Default: built from body. The quote is added below either way."),
+    .describe("Plain-text alternative of your text. Default: derived from html. Needed only without html."),
+  quote: quoteParam,
   mailbox: z.string().optional().describe("Mailbox the original is in (default: INBOX)"),
   reply_all: z.boolean().optional().describe("Reply to all original recipients (Cc them). Default false."),
   send: z.boolean().optional().describe("true = send immediately. false (default) = save a draft for review."),
@@ -115,11 +126,12 @@ const forwardSchema = z.object({
   account,
   uid: z.number().describe("UID of the message to forward"),
   to: z.string().describe("Recipient(s) to forward to (comma-separated)"),
-  body: z.string().optional().describe("Your comment (plain text). Inserted ABOVE the forwarded original."),
-  html: z
+  html: htmlParam,
+  body: z
     .string()
     .optional()
-    .describe("Optional: your comment as HTML. Default: built from body."),
+    .describe("Plain-text alternative of your comment. Default: derived from html."),
+  quote: quoteParam,
   mailbox: z.string().optional().describe("Mailbox the original is in (default: INBOX)"),
   send: z.boolean().optional().describe("true = send immediately. false (default) = save a draft for review."),
   cc: z.string().optional().describe("Cc recipients (comma-separated)."),
@@ -144,6 +156,57 @@ const sendDraftSchema = z.object({
   uid: z.number().describe("UID of the draft to send (from list_emails on the Drafts folder)"),
   mailbox: z.string().optional().describe("Drafts mailbox (default: auto-detected \\Drafts folder)"),
 });
+
+type ReplyArgs = z.infer<typeof replySchema>;
+type ForwardArgs = z.infer<typeof forwardSchema>;
+
+function fromHeader(fromName: string | undefined, from: string): string {
+  return fromName ? `"${fromName}" <${from}>` : from;
+}
+
+function referencesOf(p: any): string[] {
+  const refs = p.references ? (Array.isArray(p.references) ? p.references : [p.references]) : [];
+  return [...refs, p.messageId].filter(Boolean);
+}
+
+/** Nodemailer message for a reply to the parsed original p. */
+export function buildReplyMail(p: any, args: ReplyArgs, from: string, selfAddrs: Set<string>): Record<string, unknown> {
+  const to = args.to || addrString(addrList(p.from));
+  const cc =
+    args.cc ||
+    (args.reply_all
+      ? addrString(
+          [...addrList(p.to), ...addrList(p.cc)].filter((a) => !selfAddrs.has((a.address || "").toLowerCase()))
+        ) || undefined
+      : undefined);
+  const mode: QuoteMode = args.quote || "html";
+  const parts = originalParts(p, mode);
+  return {
+    from: fromHeader(args.from_name, from),
+    to,
+    cc,
+    subject: replySubject(p.subject),
+    inReplyTo: p.messageId,
+    references: referencesOf(p).join(" "),
+    ...buildReplyBodies({ body: args.body, html: args.html }, originalOf(p), mode),
+    attachments: [...parts.inline, ...(toNodemailerAttachments(args.attachments) || [])],
+  };
+}
+
+/** Nodemailer message forwarding the parsed original p with its attachments. */
+export function buildForwardMail(p: any, args: ForwardArgs, from: string): Record<string, unknown> {
+  const mode: QuoteMode = args.quote || "html";
+  const parts = originalParts(p, mode);
+  return {
+    from: fromHeader(args.from_name, from),
+    to: args.to,
+    cc: args.cc,
+    subject: forwardSubject(p.subject),
+    references: referencesOf(p).join(" "),
+    ...buildForwardBodies({ body: args.body, html: args.html }, originalOf(p), mode),
+    attachments: [...parts.inline, ...parts.files, ...(toNodemailerAttachments(args.attachments) || [])],
+  };
+}
 
 export function registerComposeTools(server: McpServer, accounts: Accounts) {
   const hint = accounts.hint();
@@ -189,11 +252,20 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
 
   server.tool(
     "reply_email",
-    `Reply to an email by UID — preserves the thread and quotes the original. Saves a draft by default; send=true sends now. ${hint}`,
+    `Reply to an email by UID, threaded (In-Reply-To, References) with subject "AW: …". ` +
+      `Always pass your text as html, e.g. html: "<p>Guten Tag Herr Harris,</p><p>danke für das Angebot.</p>` +
+      `<ul><li>Position 1 passt</li><li>Position 2 bitte streichen</li></ul><p><b>Termin: 15.12.</b></p>` +
+      `<p>Viele Grüße</p>". body (plain text) is derived from it. ` +
+      `The mail is multipart/alternative (text + HTML): your text, a separator line, the Outlook-style header ` +
+      `(Von, Gesendet, An, Cc, Betreff; German, Europe/Berlin), then the original as HTML with its inline images ` +
+      `(quote: "html" default, "text", "none"). No signature is added. ` +
+      `Saves a draft by default; send=true sends now. ${hint}`,
     replySchema.shape,
     async (args: z.infer<typeof replySchema>) => {
       const r = resolveBoth(args.account);
       if ("error" in r) return textResult(r.error);
+      if (!(args.html && args.html.trim()) && !(args.body && args.body.trim()))
+        return textResult("Pass your reply text as html (preferred) or body.");
       const { imap, smtp } = r;
       const selfAddrs = new Set([smtp.user.toLowerCase(), smtp.from.toLowerCase()]);
       const box = args.mailbox || "INBOX";
@@ -202,32 +274,9 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
         if (!orig) return textResult(`Message UID ${args.uid} not found in "${box}".`);
         const p = orig.parsed as any;
 
-        const toRec = args.to || addrString(addrList(p.from));
-        const ccRec =
-          args.cc ||
-          (args.reply_all
-            ? addrString(
-                [...addrList(p.to), ...addrList(p.cc)].filter(
-                  (a) => !selfAddrs.has((a.address || "").toLowerCase())
-                )
-              ) || undefined
-            : undefined);
-        const subject = /^re:/i.test(p.subject || "") ? p.subject : `Re: ${p.subject || ""}`;
-        const refs = [
-          ...(p.references ? (Array.isArray(p.references) ? p.references : [p.references]) : []),
-          p.messageId,
-        ].filter(Boolean);
-
-        const mail: Record<string, unknown> = {
-          from: args.from_name ? `"${args.from_name}" <${smtp.from}>` : smtp.from,
-          to: toRec,
-          cc: ccRec,
-          subject,
-          inReplyTo: p.messageId,
-          references: refs.join(" "),
-          ...buildReplyBodies({ body: args.body, html: args.html }, originalOf(p)),
-          attachments: [...inlineImages(p), ...(toNodemailerAttachments(args.attachments) || [])],
-        };
+        const mail = buildReplyMail(p, args, smtp.from, selfAddrs);
+        const toRec = mail.to as string;
+        const ccRec = mail.cc as string | undefined;
 
         if (args.send) {
           const info = await transportFor(smtp, r.account.id).sendMail(mail);
@@ -246,7 +295,14 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
 
   server.tool(
     "forward_email",
-    `Forward an email by UID, including the original body and attachments. Saves a draft by default; send=true sends now. ${hint}`,
+    `Forward an email by UID with its attachments, subject "WG: …". ` +
+      `Pass your comment as html, e.g. html: "<p>Hallo Johannes,</p><p>zur Info das Angebot von uniDomo.</p>` +
+      `<p>Viele Grüße</p>". body (plain text) is derived from it. ` +
+      `Built like reply_email: multipart/alternative, your text, a separator line, ` +
+      `"-------- Weitergeleitete Nachricht --------" with Von, Gesendet, An, Cc, Betreff (German, Europe/Berlin), ` +
+      `then the original as HTML with inline images (quote: "html" default, "text", "none"). ` +
+      `The original's attachments go along. No signature is added. ` +
+      `Saves a draft by default; send=true sends now. ${hint}`,
     forwardSchema.shape,
     async (args: z.infer<typeof forwardSchema>) => {
       const r = resolveBoth(args.account);
@@ -258,24 +314,7 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
         if (!orig) return textResult(`Message UID ${args.uid} not found in "${box}".`);
         const p = orig.parsed as any;
 
-        const subject = /^fwd?:/i.test(p.subject || "") ? p.subject : `Fwd: ${p.subject || ""}`;
-        const originalAttachments = (p.attachments || []).map((a: any) => ({
-          filename: a.filename || "attachment",
-          content: a.content,
-          contentType: a.contentType,
-          ...(a.cid ? { cid: a.cid } : {}),
-        }));
-        const extraAttachments = toNodemailerAttachments(args.attachments) || [];
-
-        const mail: Record<string, unknown> = {
-          from: args.from_name ? `"${args.from_name}" <${smtp.from}>` : smtp.from,
-          to: args.to,
-          cc: args.cc,
-          subject,
-          references: [p.references, p.messageId].flat().filter(Boolean).join(" "),
-          ...buildForwardBodies({ body: args.body, html: args.html }, originalOf(p)),
-          attachments: [...originalAttachments, ...extraAttachments],
-        };
+        const mail = buildForwardMail(p, args, smtp.from);
 
         if (args.send) {
           const info = await transportFor(smtp, r.account.id).sendMail(mail);

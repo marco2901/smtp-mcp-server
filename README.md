@@ -31,14 +31,14 @@ An MCP (Model Context Protocol) server for **reading (IMAP)** and **sending (SMT
 
 | Tool | Description |
 |------|-------------|
-| `reply_email` | Reply to a message by UID — keeps the thread (`In-Reply-To`/`References`), quotes the original; `reply_all` for all recipients |
+| `reply_email` | Reply to a message by UID as HTML — keeps the thread (`In-Reply-To`/`References`), quotes the original Outlook-style; `reply_all` for all recipients |
 | `forward_email` | Forward a message by UID to new recipients, including original body **and attachments** |
 | `draft_email` | Save a new draft to the Drafts folder without sending |
 | `send_draft` | Send a previously saved draft by UID, then file a copy to Sent and remove the draft |
 
 `reply_email`/`forward_email`/`draft_email` **save a draft by default** (IMAP `APPEND` to the auto-detected `\Drafts` folder) for review — then send it with `send_draft`. Pass `send=true` to send in one step; sent copies are filed to the `\Sent` folder.
 
-**Quoting.** `reply_email` and `forward_email` build `multipart/alternative` like Outlook or Apple Mail: your text (`body`, or optional `html`), then a German header line (`Am 26.11.2026 um 09:57 schrieb Name <adresse>:`, time in Europe/Berlin; for forwards `---------- Weitergeleitete Nachricht ----------` with Von/Datum/Betreff/An) and the original as an indented `<blockquote type="cite">` (cleaned original HTML, or the escaped text). The plain-text part quotes line by line with `> `. Inline images of the original are kept as `cid:` parts.
+**Quoting.** `reply_email` and `forward_email` take your text as `html` (preferred; `body` is the plain-text alternative and is derived from `html` when missing: paragraphs, `- ` lists, links as `Text (URL)`). Your HTML is wrapped in Calibri 11pt with 12px paragraph spacing unless you send your own wrapper element; no signature is added. The mail is `multipart/alternative` (text + HTML), inside `multipart/mixed` when there are attachments, with `multipart/related` for the original's inline images (logos in signatures). Below your text: a separator line, the Outlook header in German and Europe/Berlin time (`Von:`, `Gesendet: Dienstag, 8. Dezember 2026 09:29`, `An:`, `Cc:`, `Betreff:`; forwards start with `-------- Weitergeleitete Nachricht --------`), then the original. `quote` chooses `html` (default: cleaned original HTML with its styles, Safe Links and Hornetsecurity links resolved), `text` (original text, `>` levels as nested blockquotes) or `none`. The plain-text part quotes line by line with `> `, wrapped at 76 characters. Subjects get exactly one `AW: ` or `WG: `. Forwards carry the original's attachments.
 
 **Attachments.** `send_email`/`reply_email`/`forward_email`/`draft_email` accept an `attachments` array — each file as a `url` (the server fetches it; e.g. a Paperless or OneDrive share link) or as `content_base64`. To hand a file *out of* an email, use `get_attachment`, which returns a one-time download link rather than a raw blob (Claude.ai discards binary tool results). `get_attachment`/`list_attachments` and the `/files` route require `IMAP` plus `OAUTH_PUBLIC_BASE_URL`.
 
