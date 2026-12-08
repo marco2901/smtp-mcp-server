@@ -17,6 +17,7 @@ import {
   splitHtml,
   unwrapRedirect,
   unwrapRedirectsHtml,
+  unwrapRedirectsText,
 } from "../build/quote.js";
 import { buildForwardMail, buildRaw, buildReplyMail } from "../build/tools/compose.js";
 
@@ -154,6 +155,16 @@ describe("Link-Bereinigung", () => {
     assert.equal(
       unwrapRedirect("https://atpscan.global.hornetsecurity.com/index.php?atp_str=xyz&u=https%3A%2F%2Fexample.org%2Fa"),
       "https://example.org/a",
+    );
+  });
+  it("führt Hornetsecurity v5 (atpscan, viele Parameter) zurück, auch im Text", () => {
+    const hs =
+      "https://atpscan.global.hornetsecurity.com/eu/v5?d=KqkB&f=b871&i=&j=MX&k=WWAX&m=26UN&n=FZ20&r=pAst&s=d1c5" +
+      "&u=https%3A%2F%2Funidomo.de%2Fdvi.pdf";
+    assert.equal(unwrapRedirect(hs), "https://unidomo.de/dvi.pdf");
+    assert.equal(
+      unwrapRedirectsText(`Datenverarbeitungsinformationen<${hs}>`),
+      "Datenverarbeitungsinformationen<https://unidomo.de/dvi.pdf>",
     );
   });
   it("lässt mehrdeutige und fremde Links stehen", () => {
