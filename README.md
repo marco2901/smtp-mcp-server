@@ -38,6 +38,8 @@ An MCP (Model Context Protocol) server for **reading (IMAP)** and **sending (SMT
 
 `reply_email`/`forward_email`/`draft_email` **save a draft by default** (IMAP `APPEND` to the auto-detected `\Drafts` folder) for review — then send it with `send_draft`. Pass `send=true` to send in one step; sent copies are filed to the `\Sent` folder.
 
+**Quoting.** `reply_email` and `forward_email` build `multipart/alternative` like Outlook or Apple Mail: your text (`body`, or optional `html`), then a German header line (`Am 26.11.2026 um 09:57 schrieb Name <adresse>:`, time in Europe/Berlin; for forwards `---------- Weitergeleitete Nachricht ----------` with Von/Datum/Betreff/An) and the original as an indented `<blockquote type="cite">` (cleaned original HTML, or the escaped text). The plain-text part quotes line by line with `> `. Inline images of the original are kept as `cid:` parts.
+
 **Attachments.** `send_email`/`reply_email`/`forward_email`/`draft_email` accept an `attachments` array — each file as a `url` (the server fetches it; e.g. a Paperless or OneDrive share link) or as `content_base64`. To hand a file *out of* an email, use `get_attachment`, which returns a one-time download link rather than a raw blob (Claude.ai discards binary tool results). `get_attachment`/`list_attachments` and the `/files` route require `IMAP` plus `OAUTH_PUBLIC_BASE_URL`.
 
 At least one of SMTP / IMAP must be configured. UIDs returned by `list_emails`/`search_emails` are stable per mailbox — pass them to `read_email`/`reply_email`/`forward_email`/`mark_as_read`.
