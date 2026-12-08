@@ -48,6 +48,10 @@ At least one of SMTP / IMAP must be configured. UIDs returned by `list_emails`/`
 
 Set `MAIL_ACCOUNTS` to a JSON array to serve several mailboxes from one server (see `.env.example`). Every tool then takes an `account` parameter (the account `id`); omit it to use `DEFAULT_MAIL_ACCOUNT` (or the first account). Without `MAIL_ACCOUNTS`, the flat `SMTP_*`/`IMAP_*` variables define a single `default` account (backwards-compatible).
 
+### Deploying before the password is known
+
+A mailbox may be deployed with placeholder credentials — an empty value, `<...>` (e.g. `<PASSWORT_EINTRAGEN>`), `__...__`, `CHANGE_ME` or `TODO` for `user`/`pass`. The server still starts; it logs a `SETUP:` line per incomplete mailbox, `GET /health` reports `"status": "needs_setup"`, and every tool for that mailbox answers with *"Mailbox "x" is not set up yet: … Fill in the credentials in MAIL_ACCOUNTS and restart the server."* A login rejected by the IMAP server is reported as such instead of imapflow's bare "Command failed".
+
 ### `send_email` parameters
 
 | Parameter | Required | Description |
@@ -90,6 +94,8 @@ IMAP_PASS=your-password
 MCP_DOMAIN=mail-mcp.yourdomain.com
 
 MCP_API_KEY=your-secret-api-key
+# Optional: second key with read-only tools (list/read/search/folders/attachments)
+MCP_READONLY_API_KEY=another-secret-key
 
 OIDC_CLIENT_ID=mail-mcp
 OIDC_CLIENT_SECRET=your-oidc-secret
@@ -131,7 +137,11 @@ The server supports two auth mechanisms — checked in order:
    Claude.ai obtains a JWT from Authelia via OAuth authorization code flow. The server validates it against Authelia's `/api/oidc/introspection` endpoint.
    Requires `OIDC_INTROSPECTION_URL`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET`.
 
-If `MCP_API_KEY` is not set, all requests are accepted without authentication.
+If neither `MCP_API_KEY` nor `MCP_READONLY_API_KEY` is set, all requests are accepted without authentication.
+
+### Read-only key
+
+Set `MCP_READONLY_API_KEY` to a second static key for clients that must only read (e.g. a bot that scans a mailbox). A request with `Authorization: Bearer <read-only key>` sees only `list_emails`, `read_email`, `search_emails`, `list_folders`, `list_attachments`, `get_attachment` and `verify_imap_connection` — no sending, replying, drafts, flag changes, moving, deleting or folder creation. Tools are not merely hidden: they are not registered on the read-only server instance, so calling them fails with "Tool not found". Reading does not change the read state (`BODY.PEEK`). An SSE session opened with full access cannot be driven with the read-only key. `MCP_API_KEY` and OIDC tokens keep full access.
 
 ### Authelia OIDC client
 
@@ -252,6 +262,7 @@ Endpoints exposed by the server:
 | `POST /mcp` | Streamable HTTP | Primary MCP endpoint |
 | `GET /sse` | Server-Sent Events | SSE transport (Claude.ai) |
 | `POST /messages` | HTTP | SSE message handler |
+| `GET /health` | HTTP (public) | Liveness + setup state per mailbox (`ok` / `needs_setup`); never contains credentials or addresses |
 
 ## License
 

@@ -4,6 +4,7 @@ import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer";
 import { simpleParser } from "mailparser";
 import { z } from "zod/v3";
+import { setupProblem } from "../accounts";
 import type { Accounts, Account, ImapConfig, SmtpConfig } from "../accounts";
 import { withClient } from "./imap";
 import { attachmentInputSchema, toNodemailerAttachments } from "../attach-input";
@@ -175,6 +176,8 @@ export function registerComposeTools(server: McpServer, accounts: Accounts) {
     }
     if (!acc.imap || !acc.smtp)
       return { error: `Account "${acc.id}" needs both IMAP and SMTP for reply/forward/draft.` };
+    const problem = setupProblem(acc, "imap") || setupProblem(acc, "smtp");
+    if (problem) return { error: problem };
     return { account: acc, imap: acc.imap, smtp: acc.smtp };
   };
 
